@@ -1,0 +1,679 @@
+import os
+from datetime import datetime
+from collections import defaultdict
+
+from openpyxl import Workbook, load_workbook
+from telegram import ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    ConversationHandler,
+    ContextTypes,
+    filters,
+)
+
+# =========================
+# НАСТРОЙКИ
+# =========================
+BOT_TOKEN = "8790520113:AAH6DKEqBY39XoqO6dWpWqRRrsE6mFD2SE8"
+EXCEL_FILE = "sklad.xlsx"
+
+UNITS = ["кг", "ящики", "мешки", "сетки", "шт"]
+SPOILAGE_REASONS = ["гниль", "повреждение", "мягкий товар", "плесень", "другое"]
+ZONES = ["Холодильник 1", "Холодильник 2", "Машина 1", "Машина 2", "Склад"]
+
+MENU = ReplyKeyboardMarkup(
+    [
+        ["Приход", "Расход"],
+        ["Списание", "Температура"],
+        ["Остатки"],
+    ],
+    resize_keyboard=True,
+)
+
+# =========================
+# СОСТОЯНИЯ
+# =========================
+(
+    PR_PRODUCT,
+    PR_TOTAL,
+    PR_SPOILAGE,
+    PR_UNIT,
+    PR_SUPPLIER,
+    PR_COMMENT,
+
+    RS_PRODUCT,
+    RS_QTY,
+    RS_UNIT,
+    RS_DEST,
+    RS_COMMENT,
+
+    SP_PRODUCT,
+    SP_QTY,
+    SP_UNIT,
+    SP_REASON,
+    SP_COMMENT,
+
+    TM_ZONE,
+    TM_VALUE,
+    TM_COMMENT,
+) = range(18)
+
+
+# =========================
+# EXCEL ЛОГИКА
+# =========================
+def init_workbook():
+    if os.path.exists(EXCEL_FILE):
+        return
+
+    wb = Workbook()
+
+    ws1 = wb.active
+    ws1.title = "Приход"
+    ws1.append([
+        "ID", "Дата", "Время", "Товар", "Общее_кол-во", "Гниль",
+        "Годное_кол-во", "Ед", "Поставщик", "Комментарий", "Кто"
+    ])
+
+    ws2 = wb.create_sheet("Расход")
+    ws2.append([
+        "ID", "Дата", "Время", "Товар", "Кол-во",
+        "Ед", "Куда", "Комментарий", "Кто"
+    ])
+
+    ws3 = wb.create_sheet("Списание")
+    ws3.append([
+        "ID", "Дата", "Время", "Товар", "Кол-во",
+        "Ед", "Причина", "Комментарий", "Кто"
+    ])
+
+    ws4 = wb.create_sheet("Температура")
+    ws4.append([
+        "ID", "Дата", "Время", "Зона", "Температура",
+        "Комментарий", "Кто"
+    ])
+
+    ws5 = wb.create_sheet("Остатки")
+    ws5.append([
+        "Товар", "Ед", "Приход_годного", "Расход", "Списание", "Остаток"
+    ])
+
+    wb.save(EXCEL_FILE)
+
+
+def load_wb():
+    return load_workbook(EXCEL_FILE)
+
+
+def next_id(sheet_name: str) -> str:
+    wb = load_wb()
+    ws = wb[sheet_name]
+    value = ws.max_row
+    wb.close()
+    prefix_map = {
+        "Приход": "PR",
+        "Расход": "RS",
+        "Списание": "SP",
+        "Температура": "TM",
+    }
+    prefix = prefix_map.get(sheet_name, "ID")
+    return f"{prefix}-{value:05d}"
+
+
+def append_prihod(product, total_qty, spoilage, unit, supplier, comment, user_name):
+    wb = load_wb()
+    ws = wb["Приход"]
+
+    now = datetime.now()
+    rec_id = next_id("Приход")
+    good_qty = total_qty - spoilage
+
+    ws.append([
+        rec_id,
+        now.strftime("%d.%m.%Y"),
+        now.strftime("%H:%M"),
+        product,
+        total_qty,
+        spoilage,
+        good_qty,
+        unit,
+        supplier,
+        comment,
+        user_name,
+    ])
+
+    wb.save(EXCEL_FILE)
+    wb.close()
+    recalc_ostatki()
+
+
+def append_rashod(product, qty, unit, dest, comment, user_name):
+    wb = load_wb()
+    ws = wb["Расход"]
+
+    now = datetime.now()
+    rec_id = next_id("Расход")
+
+    ws.append([
+        rec_id,
+        now.strftime("%d.%m.%Y"),
+        now.strftime("%H:%M"),
+        product,
+        qty,
+        unit,
+        dest,
+        comment,
+        user_name,
+    ])
+
+    wb.save(EXCEL_FILE)
+    wb.close()
+    recalc_ostatki()
+
+
+def append_spisanie(product, qty, unit, reason, comment, user_name):
+    wb = load_wb()
+    ws = wb["Списание"]
+
+    now = datetime.now()
+    rec_id = next_id("Списание")
+
+    ws.append([
+        rec_id,
+        now.strftime("%d.%m.%Y"),
+        now.strftime("%H:%M"),
+        product,
+        qty,
+        unit,
+        reason,
+        comment,
+        user_name,
+    ])
+
+    wb.save(EXCEL_FILE)
+    wb.close()
+    recalc_ostatki()
+
+
+def append_temperature(zone, temp_value, comment, user_name):
+    wb = load_wb()
+    ws = wb["Температура"]
+
+    now = datetime.now()
+    rec_id = next_id("Температура")
+
+    ws.append([
+        rec_id,
+        now.strftime("%d.%m.%Y"),
+        now.strftime("%H:%M"),
+        zone,
+        temp_value,
+        comment,
+        user_name,
+    ])
+
+    wb.save(EXCEL_FILE)
+    wb.close()
+
+
+def recalc_ostatki():
+    wb = load_wb()
+
+    ws_pr = wb["Приход"]
+    ws_rs = wb["Расход"]
+    ws_sp = wb["Списание"]
+    ws_os = wb["Остатки"]
+
+    incoming = defaultdict(float)
+    outgoing = defaultdict(float)
+    writeoff = defaultdict(float)
+    units = {}
+
+    # Приход: берем только годное количество
+    for row in ws_pr.iter_rows(min_row=2, values_only=True):
+        if not row or not row[3]:
+            continue
+        product = str(row[3]).strip()
+        qty_good = float(row[6] or 0)
+        unit = str(row[7]).strip() if row[7] else ""
+        incoming[product] += qty_good
+        units[product] = unit
+
+    for row in ws_rs.iter_rows(min_row=2, values_only=True):
+        if not row or not row[3]:
+            continue
+        product = str(row[3]).strip()
+        qty = float(row[4] or 0)
+        unit = str(row[5]).strip() if row[5] else ""
+        outgoing[product] += qty
+        if product not in units:
+            units[product] = unit
+
+    for row in ws_sp.iter_rows(min_row=2, values_only=True):
+        if not row or not row[3]:
+            continue
+        product = str(row[3]).strip()
+        qty = float(row[4] or 0)
+        unit = str(row[5]).strip() if row[5] else ""
+        writeoff[product] += qty
+        if product not in units:
+            units[product] = unit
+
+    # Очистка листа Остатки
+    ws_os.delete_rows(2, ws_os.max_row)
+
+    all_products = sorted(set(list(incoming.keys()) + list(outgoing.keys()) + list(writeoff.keys())))
+
+    for product in all_products:
+        inc = incoming.get(product, 0)
+        out = outgoing.get(product, 0)
+        sp = writeoff.get(product, 0)
+        balance = inc - out - sp
+
+        ws_os.append([
+            product,
+            units.get(product, ""),
+            inc,
+            out,
+            sp,
+            balance,
+        ])
+
+    wb.save(EXCEL_FILE)
+    wb.close()
+
+
+def get_ostatki_text() -> str:
+    wb = load_wb()
+    ws = wb["Остатки"]
+
+    rows = list(ws.iter_rows(min_row=2, values_only=True))
+    wb.close()
+
+    if not rows:
+        return "Пока остатков нет."
+
+    lines = ["Текущие остатки:\n"]
+    for row in rows:
+        product, unit, inc, out, sp, balance = row
+        lines.append(f"{product}: {balance} {unit}")
+
+    return "\n".join(lines)
+
+
+# =========================
+# ВСПОМОГАТЕЛЬНОЕ
+# =========================
+def username_from_update(update: Update) -> str:
+    user = update.effective_user
+    if user.username:
+        return f"@{user.username}"
+    full_name = " ".join(filter(None, [user.first_name, user.last_name]))
+    return full_name or str(user.id)
+
+
+def cancel_text() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup([["Отмена"]], resize_keyboard=True)
+
+
+def parse_number(text: str) -> float | None:
+    try:
+        return float(str(text).replace(",", "."))
+    except ValueError:
+        return None
+
+
+# =========================
+# БАЗОВЫЕ КОМАНДЫ
+# =========================
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Бот учёта склада запущен.\nВыбери действие:",
+        reply_markup=MENU,
+    )
+
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    await update.message.reply_text("Действие отменено.", reply_markup=MENU)
+    return ConversationHandler.END
+
+
+async def menu_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text
+
+    if text == "Остатки":
+        await update.message.reply_text(get_ostatki_text(), reply_markup=MENU)
+        return
+
+    await update.message.reply_text("Выбери кнопку из меню.", reply_markup=MENU)
+
+
+# =========================
+# ПРИХОД
+# =========================
+async def prihod_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Введи товар:", reply_markup=cancel_text())
+    return PR_PRODUCT
+
+
+async def prihod_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["product"] = update.message.text.strip()
+    await update.message.reply_text("Введи общее количество:")
+    return PR_TOTAL
+
+
+async def prihod_total(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    qty = parse_number(update.message.text)
+    if qty is None or qty < 0:
+        await update.message.reply_text("Введи число, например: 50 или 12.5")
+        return PR_TOTAL
+
+    context.user_data["total_qty"] = qty
+    await update.message.reply_text("Введи количество гнили (если нет — 0):")
+    return PR_SPOILAGE
+
+
+async def prihod_spoilage(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    spoilage = parse_number(update.message.text)
+    if spoilage is None or spoilage < 0:
+        await update.message.reply_text("Введи число, например: 0 или 3.5")
+        return PR_SPOILAGE
+
+    total_qty = context.user_data["total_qty"]
+    if spoilage > total_qty:
+        await update.message.reply_text("Гниль не может быть больше общего количества.")
+        return PR_SPOILAGE
+
+    context.user_data["spoilage"] = spoilage
+    await update.message.reply_text(
+        "Выбери единицу измерения:",
+        reply_markup=ReplyKeyboardMarkup([[u] for u in UNITS] + [["Отмена"]], resize_keyboard=True),
+    )
+    return PR_UNIT
+
+
+async def prihod_unit(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    unit = update.message.text.strip()
+    context.user_data["unit"] = unit
+    await update.message.reply_text("Введи поставщика / базар:", reply_markup=cancel_text())
+    return PR_SUPPLIER
+
+
+async def prihod_supplier(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["supplier"] = update.message.text.strip()
+    await update.message.reply_text("Комментарий (или напиши '-'):")
+    return PR_COMMENT
+
+
+async def prihod_comment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    comment = update.message.text.strip()
+    if comment == "-":
+        comment = ""
+
+    user_name = username_from_update(update)
+
+    append_prihod(
+        product=context.user_data["product"],
+        total_qty=context.user_data["total_qty"],
+        spoilage=context.user_data["spoilage"],
+        unit=context.user_data["unit"],
+        supplier=context.user_data["supplier"],
+        comment=comment,
+        user_name=user_name,
+    )
+
+    good = context.user_data["total_qty"] - context.user_data["spoilage"]
+
+    context.user_data.clear()
+    await update.message.reply_text(
+        f"✅ Приход записан\n"
+        f"Товар: {context.user_data.get('product', '')}\n"
+        f"Годное количество: {good}",
+        reply_markup=MENU,
+    )
+    return ConversationHandler.END
+
+
+# =========================
+# РАСХОД
+# =========================
+async def rashod_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Введи товар:", reply_markup=cancel_text())
+    return RS_PRODUCT
+
+
+async def rashod_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["product"] = update.message.text.strip()
+    await update.message.reply_text("Введи количество:")
+    return RS_QTY
+
+
+async def rashod_qty(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    qty = parse_number(update.message.text)
+    if qty is None or qty < 0:
+        await update.message.reply_text("Введи число.")
+        return RS_QTY
+
+    context.user_data["qty"] = qty
+    await update.message.reply_text(
+        "Выбери единицу измерения:",
+        reply_markup=ReplyKeyboardMarkup([[u] for u in UNITS] + [["Отмена"]], resize_keyboard=True),
+    )
+    return RS_UNIT
+
+
+async def rashod_unit(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["unit"] = update.message.text.strip()
+    await update.message.reply_text("Куда ушло? (машина / точка / клиент)", reply_markup=cancel_text())
+    return RS_DEST
+
+
+async def rashod_dest(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["dest"] = update.message.text.strip()
+    await update.message.reply_text("Комментарий (или напиши '-'):")
+    return RS_COMMENT
+
+
+async def rashod_comment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    comment = update.message.text.strip()
+    if comment == "-":
+        comment = ""
+
+    user_name = username_from_update(update)
+
+    append_rashod(
+        product=context.user_data["product"],
+        qty=context.user_data["qty"],
+        unit=context.user_data["unit"],
+        dest=context.user_data["dest"],
+        comment=comment,
+        user_name=user_name,
+    )
+
+    context.user_data.clear()
+    await update.message.reply_text("✅ Расход записан", reply_markup=MENU)
+    return ConversationHandler.END
+
+
+# =========================
+# СПИСАНИЕ
+# =========================
+async def spisanie_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Введи товар:", reply_markup=cancel_text())
+    return SP_PRODUCT
+
+
+async def spisanie_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["product"] = update.message.text.strip()
+    await update.message.reply_text("Введи количество:")
+    return SP_QTY
+
+
+async def spisanie_qty(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    qty = parse_number(update.message.text)
+    if qty is None or qty < 0:
+        await update.message.reply_text("Введи число.")
+        return SP_QTY
+
+    context.user_data["qty"] = qty
+    await update.message.reply_text(
+        "Выбери единицу измерения:",
+        reply_markup=ReplyKeyboardMarkup([[u] for u in UNITS] + [["Отмена"]], resize_keyboard=True),
+    )
+    return SP_UNIT
+
+
+async def spisanie_unit(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["unit"] = update.message.text.strip()
+    await update.message.reply_text(
+        "Выбери причину:",
+        reply_markup=ReplyKeyboardMarkup([[r] for r in SPOILAGE_REASONS] + [["Отмена"]], resize_keyboard=True),
+    )
+    return SP_REASON
+
+
+async def spisanie_reason(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["reason"] = update.message.text.strip()
+    await update.message.reply_text("Комментарий (или напиши '-'):", reply_markup=cancel_text())
+    return SP_COMMENT
+
+
+async def spisanie_comment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    comment = update.message.text.strip()
+    if comment == "-":
+        comment = ""
+
+    user_name = username_from_update(update)
+
+    append_spisanie(
+        product=context.user_data["product"],
+        qty=context.user_data["qty"],
+        unit=context.user_data["unit"],
+        reason=context.user_data["reason"],
+        comment=comment,
+        user_name=user_name,
+    )
+
+    context.user_data.clear()
+    await update.message.reply_text("✅ Списание записано", reply_markup=MENU)
+    return ConversationHandler.END
+
+
+# =========================
+# ТЕМПЕРАТУРА
+# =========================
+async def temp_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Выбери зону:",
+        reply_markup=ReplyKeyboardMarkup([[z] for z in ZONES] + [["Отмена"]], resize_keyboard=True),
+    )
+    return TM_ZONE
+
+
+async def temp_zone(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["zone"] = update.message.text.strip()
+    await update.message.reply_text("Введи температуру, например: 4 или -1")
+    return TM_VALUE
+
+
+async def temp_value(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    value = parse_number(update.message.text)
+    if value is None:
+        await update.message.reply_text("Введи число, например: 4 или -1")
+        return TM_VALUE
+
+    context.user_data["temp"] = value
+    await update.message.reply_text("Комментарий (или напиши '-'):", reply_markup=cancel_text())
+    return TM_COMMENT
+
+
+async def temp_comment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    comment = update.message.text.strip()
+    if comment == "-":
+        comment = ""
+
+    user_name = username_from_update(update)
+
+    append_temperature(
+        zone=context.user_data["zone"],
+        temp_value=context.user_data["temp"],
+        comment=comment,
+        user_name=user_name,
+    )
+
+    context.user_data.clear()
+    await update.message.reply_text("✅ Температура записана", reply_markup=MENU)
+    return ConversationHandler.END
+
+
+# =========================
+# MAIN
+# =========================
+def main():
+    init_workbook()
+
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    prihod_conv = ConversationHandler(
+        entry_points=[MessageHandler(filters.Regex("^Приход$"), prihod_start)],
+        states={
+            PR_PRODUCT: [MessageHandler(filters.TEXT & ~filters.COMMAND, prihod_product)],
+            PR_TOTAL: [MessageHandler(filters.TEXT & ~filters.COMMAND, prihod_total)],
+            PR_SPOILAGE: [MessageHandler(filters.TEXT & ~filters.COMMAND, prihod_spoilage)],
+            PR_UNIT: [MessageHandler(filters.TEXT & ~filters.COMMAND, prihod_unit)],
+            PR_SUPPLIER: [MessageHandler(filters.TEXT & ~filters.COMMAND, prihod_supplier)],
+            PR_COMMENT: [MessageHandler(filters.TEXT & ~filters.COMMAND, prihod_comment)],
+        },
+        fallbacks=[MessageHandler(filters.Regex("^Отмена$"), cancel)],
+    )
+
+    rashod_conv = ConversationHandler(
+        entry_points=[MessageHandler(filters.Regex("^Расход$"), rashod_start)],
+        states={
+            RS_PRODUCT: [MessageHandler(filters.TEXT & ~filters.COMMAND, rashod_product)],
+            RS_QTY: [MessageHandler(filters.TEXT & ~filters.COMMAND, rashod_qty)],
+            RS_UNIT: [MessageHandler(filters.TEXT & ~filters.COMMAND, rashod_unit)],
+            RS_DEST: [MessageHandler(filters.TEXT & ~filters.COMMAND, rashod_dest)],
+            RS_COMMENT: [MessageHandler(filters.TEXT & ~filters.COMMAND, rashod_comment)],
+        },
+        fallbacks=[MessageHandler(filters.Regex("^Отмена$"), cancel)],
+    )
+
+    spisanie_conv = ConversationHandler(
+        entry_points=[MessageHandler(filters.Regex("^Списание$"), spisanie_start)],
+        states={
+            SP_PRODUCT: [MessageHandler(filters.TEXT & ~filters.COMMAND, spisanie_product)],
+            SP_QTY: [MessageHandler(filters.TEXT & ~filters.COMMAND, spisanie_qty)],
+            SP_UNIT: [MessageHandler(filters.TEXT & ~filters.COMMAND, spisanie_unit)],
+            SP_REASON: [MessageHandler(filters.TEXT & ~filters.COMMAND, spisanie_reason)],
+            SP_COMMENT: [MessageHandler(filters.TEXT & ~filters.COMMAND, spisanie_comment)],
+        },
+        fallbacks=[MessageHandler(filters.Regex("^Отмена$"), cancel)],
+    )
+
+    temp_conv = ConversationHandler(
+        entry_points=[MessageHandler(filters.Regex("^Температура$"), temp_start)],
+        states={
+            TM_ZONE: [MessageHandler(filters.TEXT & ~filters.COMMAND, temp_zone)],
+            TM_VALUE: [MessageHandler(filters.TEXT & ~filters.COMMAND, temp_value)],
+            TM_COMMENT: [MessageHandler(filters.TEXT & ~filters.COMMAND, temp_comment)],
+        },
+        fallbacks=[MessageHandler(filters.Regex("^Отмена$"), cancel)],
+    )
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(prihod_conv)
+    app.add_handler(rashod_conv)
+    app.add_handler(spisanie_conv)
+    app.add_handler(temp_conv)
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, menu_router))
+
+    print("Бот запущен...")
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
